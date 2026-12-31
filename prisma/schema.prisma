@@ -1,0 +1,798 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Rules Prisma cannot express (checks, partial indexes, append-only triggers)
+// are at the end of the first migration (init_full_schema).
+
+// ---------- Enums ----------
+
+enum StaffRole {
+  MANAGER
+  CASHIER
+  STOCK_OFFICER
+}
+
+enum PaymentMethod {
+  CASH
+  TRANSFER
+  CARD
+  CREDIT
+}
+
+enum SaleStatus {
+  COMPLETED
+  REFUNDED
+}
+
+enum TransferStatus {
+  WAITING
+  CONFIRMED
+}
+
+enum HeldSaleStatus {
+  HELD
+  RESUMED
+  COMPLETED
+  CANCELLED
+}
+
+enum DiscountType {
+  AMOUNT
+  PERCENT
+}
+
+enum StockMovementType {
+  OPENING
+  RECEIVED
+  SALE
+  REFUND
+  DAMAGED
+  MISSING
+  EXPIRED
+  COUNT
+  EDIT
+}
+
+enum StockCountStatus {
+  PENDING
+  APPLIED
+  REJECTED
+  CANCELLED
+}
+
+enum ApprovalKind {
+  REFUND
+  DISCOUNT
+  STOCK_COUNT
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum PaperWidth {
+  MM58
+  MM80
+}
+
+enum LogLevel {
+  INFO
+  WARN
+  ERROR
+}
+
+// ---------- Identity ----------
+
+/// A person who owns stores. The only account that is not tied to one store.
+model Owner {
+  id                  String    @id @default(uuid(7)) @db.Uuid
+  name                String
+  businessName        String
+  /// Trimmed and lower-case.
+  email               String    @unique
+  phone               String?
+  passwordHash        String
+  approvalPinHash     String?
+  failedLoginCount    Int       @default(0)
+  lockedUntil         DateTime? @db.Timestamptz(3)
+  approvalFailedCount Int       @default(0)
+  approvalLockedUntil DateTime? @db.Timestamptz(3)
+  lastLoginAt         DateTime? @db.Timestamptz(3)
+  createdAt           DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime  @updatedAt @db.Timestamptz(3)
+
+  stores              Store[]
+  memberships         StoreMember[]
+  sessions            AuthSession[]
+  passwordResetTokens PasswordResetToken[]
+  auditChains         AuditChain[]
+  auditLogs           AuditLog[]
+  systemLogs          SystemLog[]
+}
+
+/// One role in one store. The store and staff code never change.
+model Staff {
+  id                  String    @id @default(uuid(7)) @db.Uuid
+  storeId             String    @db.Uuid
+  staffCode           String    @unique
+  /// Letters and digits only, used for sign-in.
+  staffCodeKey        String    @unique
+  name                String
+  phone               String?
+  role                StaffRole
+  pinHash             String
+  mustChangePin       Boolean   @default(true)
+  failedLoginCount    Int       @default(0)
+  lockedUntil         DateTime? @db.Timestamptz(3)
+  approvalFailedCount Int       @default(0)
+  approvalLockedUntil DateTime? @db.Timestamptz(3)
+  deactivatedAt       DateTime? @db.Timestamptz(3)
+  deactivationReason  String?
+  lastLoginAt         DateTime? @db.Timestamptz(3)
+  createdAt           DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime  @updatedAt @db.Timestamptz(3)
+
+  store      Store         @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  member     StoreMember?
+  sessions   AuthSession[]
+  auditLogs  AuditLog[]
+  systemLogs SystemLog[]
+
+  @@unique([id, storeId])
+  @@index([storeId, deactivatedAt])
+}
+
+/// "Who did it" inside one store: either its owner or one of its staff.
+model StoreMember {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  storeId   String   @db.Uuid
+  ownerId   String?  @db.Uuid
+  staffId   String?  @db.Uuid
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  store      Store  @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  owner      Owner? @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  /// Proves that the owner really owns this store.
+  ownedStore Store? @relation("OwnerMembership", fields: [storeId, ownerId], references: [id, ownerId], onDelete: Restrict)
+  staff      Staff? @relation(fields: [staffId, storeId], references: [id, storeId], onDelete: Restrict)
+
+  movementsCreated   StockMovement[]   @relation("MovementCreatedBy")
+  movementsApproved  StockMovement[]   @relation("MovementApprovedBy")
+  countsCreated      StockCount[]      @relation("CountCreatedBy")
+  countsApproved     StockCount[]      @relation("CountApprovedBy")
+  sales              Sale[]            @relation("SaleSoldBy")
+  discountsApproved  Sale[]            @relation("SaleDiscountApprovedBy")
+  transfersConfirmed Sale[]            @relation("SaleTransferConfirmedBy")
+  refunds            Refund[]          @relation("RefundedBy")
+  refundsApproved    Refund[]          @relation("RefundApprovedBy")
+  heldSales          HeldSale[]        @relation("HeldBy")
+  repayments         Repayment[]       @relation("RepaymentReceivedBy")
+  expenses           Expense[]         @relation("ExpenseRecordedBy")
+  expenseRevisions   ExpenseRevision[] @relation("ExpenseEditedBy")
+  approvalsRequested ApprovalRequest[] @relation("ApprovalRequestedBy")
+  approvalsDecided   ApprovalRequest[] @relation("ApprovalDecidedBy")
+  activities         ActivityLog[]     @relation("ActivityActor")
+  activitiesApproved ActivityLog[]     @relation("ActivityApprovedBy")
+
+  @@unique([id, storeId])
+  @@unique([storeId, ownerId])
+  @@unique([staffId, storeId])
+}
+
+/// One sign-in on one device.
+model AuthSession {
+  id                String    @id @default(uuid(7)) @db.Uuid
+  ownerId           String?   @db.Uuid
+  staffId           String?   @db.Uuid
+  refreshTokenHash  String    @unique
+  previousTokenHash String?
+  rotatedAt         DateTime? @db.Timestamptz(3)
+  expiresAt         DateTime  @db.Timestamptz(3)
+  lastUsedAt        DateTime  @default(now()) @db.Timestamptz(3)
+  revokedAt         DateTime? @db.Timestamptz(3)
+  revokedReason     String?
+  userAgent         String?
+  ipAddress         String?
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
+
+  owner Owner? @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  staff Staff? @relation(fields: [staffId], references: [id], onDelete: Restrict)
+
+  @@index([ownerId])
+  @@index([staffId])
+  @@index([expiresAt])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  ownerId   String    @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime  @db.Timestamptz(3)
+  usedAt    DateTime? @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+
+  owner Owner @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+
+  @@index([ownerId])
+}
+
+// ---------- Stores ----------
+
+/// The tenant. Everything a business records belongs to exactly one store.
+model Store {
+  id          String    @id @default(uuid(7)) @db.Uuid
+  ownerId     String    @db.Uuid
+  name        String
+  address     String?
+  phone       String?
+  closedAt    DateTime? @db.Timestamptz(3)
+  closeReason String?
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @db.Timestamptz(3)
+
+  owner                Owner                 @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  settings             StoreSettings?
+  counter              StoreCounter?
+  auditChain           AuditChain?
+  staff                Staff[]
+  members              StoreMember[]
+  ownerMemberships     StoreMember[]         @relation("OwnerMembership")
+  categories           Category[]
+  products             Product[]
+  stockMovements       StockMovement[]
+  stockCounts          StockCount[]
+  stockCountItems      StockCountItem[]
+  customers            Customer[]
+  sales                Sale[]
+  saleItems            SaleItem[]
+  refunds              Refund[]
+  heldSales            HeldSale[]
+  heldSaleItems        HeldSaleItem[]
+  repayments           Repayment[]
+  repaymentAllocations RepaymentAllocation[]
+  expenses             Expense[]
+  expenseRevisions     ExpenseRevision[]
+  approvalRequests     ApprovalRequest[]
+  activityLogs         ActivityLog[]
+  auditLogs            AuditLog[]
+  systemLogs           SystemLog[]
+
+  @@unique([id, ownerId])
+  @@index([ownerId, closedAt])
+}
+
+model StoreSettings {
+  storeId           String     @id @db.Uuid
+  receiptName       String
+  receiptPhone      String?
+  receiptFooter     String     @default("Thank you for shopping with us!")
+  defaultLowStock   Int        @default(5)
+  approveDiscount   Boolean    @default(true)
+  approveRefund     Boolean    @default(true)
+  approveStockCount Boolean    @default(true)
+  paperWidth        PaperWidth @default(MM80)
+  receiptCopies     Int        @default(1)
+  autoPrint         Boolean    @default(false)
+  createdAt         DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime   @updatedAt @db.Timestamptz(3)
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Restrict)
+}
+
+/// Kept apart from Store because every checkout locks this row.
+model StoreCounter {
+  storeId       String   @id @db.Uuid
+  lastReceiptNo Int      @default(0)
+  createdAt     DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(3)
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Restrict)
+}
+
+// ---------- Catalogue and stock ----------
+
+model Category {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  storeId   String   @db.Uuid
+  name      String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  store    Store     @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  products Product[]
+
+  @@unique([id, storeId])
+}
+
+model Product {
+  id                String    @id @default(uuid(7)) @db.Uuid
+  storeId           String    @db.Uuid
+  categoryId        String?   @db.Uuid
+  name              String
+  description       String?
+  imagePath         String?
+  unit              String
+  barcode           String?
+  costPrice         Decimal   @db.Decimal(14, 2)
+  sellingPrice      Decimal   @db.Decimal(14, 2)
+  /// Cached total of StockMovement. Changes only together with a movement.
+  quantity          Int       @default(0)
+  lowStockThreshold Int
+  archivedAt        DateTime? @db.Timestamptz(3)
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
+
+  store         Store            @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  category      Category?        @relation(fields: [categoryId, storeId], references: [id, storeId], onDelete: Restrict)
+  movements     StockMovement[]
+  countItems    StockCountItem[]
+  saleItems     SaleItem[]
+  heldSaleItems HeldSaleItem[]
+
+  @@unique([id, storeId])
+  @@index([storeId, archivedAt, name])
+  @@index([storeId, categoryId])
+}
+
+/// Append-only stock ledger.
+model StockMovement {
+  id              String            @id @default(uuid(7)) @db.Uuid
+  storeId         String            @db.Uuid
+  productId       String            @db.Uuid
+  type            StockMovementType
+  /// Positive adds stock, negative removes it.
+  quantityChange  Int
+  quantityAfter   Int
+  note            String?
+  unitCostBefore  Decimal?          @db.Decimal(14, 2)
+  unitCostAfter   Decimal?          @db.Decimal(14, 2)
+  saleId          String?           @db.Uuid
+  refundId        String?           @db.Uuid
+  stockCountId    String?           @db.Uuid
+  /// Stops a repeated "receive stock" request from counting twice.
+  clientRequestId String?           @db.Uuid
+  createdById     String            @db.Uuid
+  approvedById    String?           @db.Uuid
+  createdAt       DateTime          @default(now()) @db.Timestamptz(3)
+
+  store      Store        @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  product    Product      @relation(fields: [productId, storeId], references: [id, storeId], onDelete: Restrict)
+  sale       Sale?        @relation(fields: [saleId, storeId], references: [id, storeId], onDelete: Restrict)
+  refund     Refund?      @relation(fields: [refundId, storeId], references: [id, storeId], onDelete: Restrict)
+  stockCount StockCount?  @relation(fields: [stockCountId, storeId], references: [id, storeId], onDelete: Restrict)
+  createdBy  StoreMember  @relation("MovementCreatedBy", fields: [createdById, storeId], references: [id, storeId], onDelete: Restrict)
+  approvedBy StoreMember? @relation("MovementApprovedBy", fields: [approvedById, storeId], references: [id, storeId], onDelete: Restrict)
+
+  @@unique([storeId, clientRequestId])
+  @@index([storeId, createdAt])
+  @@index([productId, createdAt])
+  @@index([storeId, type, createdAt])
+}
+
+model StockCount {
+  id           String           @id @default(uuid(7)) @db.Uuid
+  storeId      String           @db.Uuid
+  status       StockCountStatus
+  note         String?
+  createdById  String           @db.Uuid
+  approvedById String?          @db.Uuid
+  appliedAt    DateTime?        @db.Timestamptz(3)
+  createdAt    DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime         @updatedAt @db.Timestamptz(3)
+
+  store           Store            @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  createdBy       StoreMember      @relation("CountCreatedBy", fields: [createdById, storeId], references: [id, storeId], onDelete: Restrict)
+  approvedBy      StoreMember?     @relation("CountApprovedBy", fields: [approvedById, storeId], references: [id, storeId], onDelete: Restrict)
+  items           StockCountItem[]
+  movements       StockMovement[]
+  approvalRequest ApprovalRequest?
+
+  @@unique([id, storeId])
+  @@index([storeId, createdAt])
+}
+
+model StockCountItem {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  storeId         String   @db.Uuid
+  stockCountId    String   @db.Uuid
+  productId       String   @db.Uuid
+  systemQuantity  Int
+  countedQuantity Int
+  difference      Int
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+
+  store      Store      @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  stockCount StockCount @relation(fields: [stockCountId, storeId], references: [id, storeId], onDelete: Restrict)
+  product    Product    @relation(fields: [productId, storeId], references: [id, storeId], onDelete: Restrict)
+
+  @@unique([stockCountId, productId])
+}
+
+// ---------- Customers ----------
+
+model Customer {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  storeId   String   @db.Uuid
+  name      String
+  phone     String?
+  /// Digits only, in 234 form, so one number cannot be saved twice.
+  phoneKey  String?
+  address   String?
+  note      String?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  store      Store       @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  sales      Sale[]
+  heldSales  HeldSale[]
+  repayments Repayment[]
+
+  @@unique([id, storeId])
+  @@unique([storeId, phoneKey])
+  @@index([storeId, name])
+}
+
+// ---------- Sales ----------
+
+model Sale {
+  id                    String          @id @default(uuid(7)) @db.Uuid
+  storeId               String          @db.Uuid
+  receiptNo             Int
+  /// Sent by the till, so a double tap cannot record a sale twice.
+  clientRequestId       String          @db.Uuid
+  status                SaleStatus      @default(COMPLETED)
+  method                PaymentMethod
+  subtotal              Decimal         @db.Decimal(14, 2)
+  discount              Decimal         @default(0) @db.Decimal(14, 2)
+  total                 Decimal         @db.Decimal(14, 2)
+  soldById              String          @db.Uuid
+  discountApprovedById  String?         @db.Uuid
+  customerId            String?         @db.Uuid
+  amountReceived        Decimal?        @db.Decimal(14, 2)
+  changeGiven           Decimal?        @db.Decimal(14, 2)
+  paymentReference      String?
+  transferStatus        TransferStatus?
+  transferConfirmedById String?         @db.Uuid
+  transferConfirmedAt   DateTime?       @db.Timestamptz(3)
+  dueDate               DateTime?       @db.Date
+  depositAmount         Decimal?        @db.Decimal(14, 2)
+  creditAmount          Decimal?        @db.Decimal(14, 2)
+  /// Cached: creditAmount minus repayments, and 0 after a refund.
+  creditOutstanding     Decimal         @default(0) @db.Decimal(14, 2)
+  printCount            Int             @default(0)
+  createdAt             DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime        @updatedAt @db.Timestamptz(3)
+
+  store               Store                 @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  soldBy              StoreMember           @relation("SaleSoldBy", fields: [soldById, storeId], references: [id, storeId], onDelete: Restrict)
+  discountApprovedBy  StoreMember?          @relation("SaleDiscountApprovedBy", fields: [discountApprovedById, storeId], references: [id, storeId], onDelete: Restrict)
+  transferConfirmedBy StoreMember?          @relation("SaleTransferConfirmedBy", fields: [transferConfirmedById, storeId], references: [id, storeId], onDelete: Restrict)
+  customer            Customer?             @relation(fields: [customerId, storeId], references: [id, storeId], onDelete: Restrict)
+  items               SaleItem[]
+  refund              Refund?
+  heldSale            HeldSale?
+  movements           StockMovement[]
+  allocations         RepaymentAllocation[]
+  approvalRequests    ApprovalRequest[]
+
+  @@unique([id, storeId])
+  @@unique([storeId, receiptNo])
+  @@unique([storeId, clientRequestId])
+  @@index([storeId, createdAt])
+  @@index([storeId, soldById, createdAt])
+  @@index([storeId, customerId, dueDate])
+  @@index([storeId, transferStatus])
+}
+
+/// Snapshot of the product at the moment of sale. Never edited.
+model SaleItem {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  storeId     String   @db.Uuid
+  saleId      String   @db.Uuid
+  productId   String   @db.Uuid
+  productName String
+  unit        String
+  barcode     String?
+  quantity    Int
+  unitPrice   Decimal  @db.Decimal(14, 2)
+  unitCost    Decimal  @db.Decimal(14, 2)
+  lineTotal   Decimal  @db.Decimal(14, 2)
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  store   Store   @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  sale    Sale    @relation(fields: [saleId, storeId], references: [id, storeId], onDelete: Restrict)
+  product Product @relation(fields: [productId, storeId], references: [id, storeId], onDelete: Restrict)
+
+  @@unique([saleId, productId])
+  @@index([storeId, productId])
+}
+
+model Refund {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  storeId        String   @db.Uuid
+  saleId         String   @db.Uuid
+  amount         Decimal  @db.Decimal(14, 2)
+  /// Cash to hand back: less than amount when part of a credit sale was unpaid.
+  amountReturned Decimal  @db.Decimal(14, 2)
+  reason         String
+  refundedById   String   @db.Uuid
+  approvedById   String?  @db.Uuid
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  store      Store           @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  sale       Sale            @relation(fields: [saleId, storeId], references: [id, storeId], onDelete: Restrict)
+  refundedBy StoreMember     @relation("RefundedBy", fields: [refundedById, storeId], references: [id, storeId], onDelete: Restrict)
+  approvedBy StoreMember?    @relation("RefundApprovedBy", fields: [approvedById, storeId], references: [id, storeId], onDelete: Restrict)
+  movements  StockMovement[]
+
+  @@unique([id, storeId])
+  @@unique([saleId, storeId])
+  @@index([storeId, createdAt])
+}
+
+/// A parked cart. It has no receipt and does not touch stock or money.
+model HeldSale {
+  id               String         @id @default(uuid(7)) @db.Uuid
+  storeId          String         @db.Uuid
+  status           HeldSaleStatus @default(HELD)
+  heldById         String         @db.Uuid
+  customerId       String?        @db.Uuid
+  discountType     DiscountType   @default(AMOUNT)
+  discountValue    Decimal        @default(0) @db.Decimal(14, 2)
+  method           PaymentMethod
+  paymentReference String?
+  dueDate          DateTime?      @db.Date
+  depositAmount    Decimal?       @db.Decimal(14, 2)
+  totalEstimate    Decimal        @db.Decimal(14, 2)
+  cancelReason     String?
+  saleId           String?        @db.Uuid
+  createdAt        DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime       @updatedAt @db.Timestamptz(3)
+
+  store            Store             @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  heldBy           StoreMember       @relation("HeldBy", fields: [heldById, storeId], references: [id, storeId], onDelete: Restrict)
+  customer         Customer?         @relation(fields: [customerId, storeId], references: [id, storeId], onDelete: Restrict)
+  sale             Sale?             @relation(fields: [saleId, storeId], references: [id, storeId], onDelete: Restrict)
+  items            HeldSaleItem[]
+  approvalRequests ApprovalRequest[]
+
+  @@unique([id, storeId])
+  @@unique([saleId, storeId])
+  @@index([storeId, status, createdAt])
+}
+
+model HeldSaleItem {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  storeId    String   @db.Uuid
+  heldSaleId String   @db.Uuid
+  productId  String   @db.Uuid
+  quantity   Int
+  unitPrice  Decimal  @db.Decimal(14, 2)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  store    Store    @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  heldSale HeldSale @relation(fields: [heldSaleId, storeId], references: [id, storeId], onDelete: Restrict)
+  product  Product  @relation(fields: [productId, storeId], references: [id, storeId], onDelete: Restrict)
+
+  @@unique([heldSaleId, productId])
+}
+
+// ---------- Credit repayments ----------
+
+model Repayment {
+  id              String        @id @default(uuid(7)) @db.Uuid
+  storeId         String        @db.Uuid
+  customerId      String        @db.Uuid
+  clientRequestId String        @db.Uuid
+  amount          Decimal       @db.Decimal(14, 2)
+  method          PaymentMethod
+  receivedById    String        @db.Uuid
+  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
+
+  store       Store                 @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  customer    Customer              @relation(fields: [customerId, storeId], references: [id, storeId], onDelete: Restrict)
+  receivedBy  StoreMember           @relation("RepaymentReceivedBy", fields: [receivedById, storeId], references: [id, storeId], onDelete: Restrict)
+  allocations RepaymentAllocation[]
+
+  @@unique([id, storeId])
+  @@unique([storeId, clientRequestId])
+  @@index([storeId, customerId, createdAt])
+  @@index([storeId, createdAt])
+}
+
+/// Which credit sale a repayment settled, oldest first.
+model RepaymentAllocation {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  storeId     String   @db.Uuid
+  repaymentId String   @db.Uuid
+  saleId      String   @db.Uuid
+  amount      Decimal  @db.Decimal(14, 2)
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  store     Store     @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  repayment Repayment @relation(fields: [repaymentId, storeId], references: [id, storeId], onDelete: Restrict)
+  sale      Sale      @relation(fields: [saleId, storeId], references: [id, storeId], onDelete: Restrict)
+
+  @@unique([repaymentId, saleId])
+  @@index([saleId])
+}
+
+// ---------- Expenses ----------
+
+model Expense {
+  id                String    @id @default(uuid(7)) @db.Uuid
+  storeId           String    @db.Uuid
+  amount            Decimal   @db.Decimal(14, 2)
+  expenseDate       DateTime  @db.Date
+  category          String
+  description       String
+  recordedById      String    @db.Uuid
+  /// Path in Supabase Storage. The image itself is never stored here.
+  receiptPath       String?
+  receiptMimeType   String?
+  receiptSizeBytes  Int?
+  receiptUploadedAt DateTime? @db.Timestamptz(3)
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
+
+  store      Store             @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  recordedBy StoreMember       @relation("ExpenseRecordedBy", fields: [recordedById, storeId], references: [id, storeId], onDelete: Restrict)
+  revisions  ExpenseRevision[]
+
+  @@unique([id, storeId])
+  @@index([storeId, expenseDate])
+}
+
+/// Append-only edit history.
+model ExpenseRevision {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  storeId    String   @db.Uuid
+  expenseId  String   @db.Uuid
+  editedById String   @db.Uuid
+  /// [{ field, from, to }]
+  changes    Json
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  store    Store       @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  expense  Expense     @relation(fields: [expenseId, storeId], references: [id, storeId], onDelete: Restrict)
+  editedBy StoreMember @relation("ExpenseEditedBy", fields: [editedById, storeId], references: [id, storeId], onDelete: Restrict)
+
+  @@index([expenseId, createdAt])
+}
+
+// ---------- Approvals ----------
+
+model ApprovalRequest {
+  id              String         @id @default(uuid(7)) @db.Uuid
+  storeId         String         @db.Uuid
+  kind            ApprovalKind
+  status          ApprovalStatus @default(PENDING)
+  title           String
+  reason          String
+  amount          Decimal?       @db.Decimal(14, 2)
+  saleId          String?        @db.Uuid
+  heldSaleId      String?        @db.Uuid
+  stockCountId    String?        @db.Uuid
+  requestedById   String         @db.Uuid
+  decidedById     String?        @db.Uuid
+  decidedAt       DateTime?      @db.Timestamptz(3)
+  decisionNote    String?
+  requesterSeenAt DateTime?      @db.Timestamptz(3)
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @db.Timestamptz(3)
+
+  store       Store        @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  sale        Sale?        @relation(fields: [saleId, storeId], references: [id, storeId], onDelete: Restrict)
+  heldSale    HeldSale?    @relation(fields: [heldSaleId, storeId], references: [id, storeId], onDelete: Restrict)
+  stockCount  StockCount?  @relation(fields: [stockCountId, storeId], references: [id, storeId], onDelete: Restrict)
+  requestedBy StoreMember  @relation("ApprovalRequestedBy", fields: [requestedById, storeId], references: [id, storeId], onDelete: Restrict)
+  decidedBy   StoreMember? @relation("ApprovalDecidedBy", fields: [decidedById, storeId], references: [id, storeId], onDelete: Restrict)
+
+  @@unique([stockCountId, storeId])
+  @@index([storeId, status, createdAt])
+  @@index([storeId, requestedById, createdAt])
+}
+
+// ---------- Logs ----------
+
+/// Append-only, readable history of who did what.
+model ActivityLog {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  storeId      String   @db.Uuid
+  actorId      String   @db.Uuid
+  action       String
+  detail       String
+  reason       String?
+  approvedById String?  @db.Uuid
+  entityType   String?
+  entityId     String?  @db.Uuid
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  store      Store        @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  actor      StoreMember  @relation("ActivityActor", fields: [actorId, storeId], references: [id, storeId], onDelete: Restrict)
+  approvedBy StoreMember? @relation("ActivityApprovedBy", fields: [approvedById, storeId], references: [id, storeId], onDelete: Restrict)
+
+  @@index([storeId, createdAt])
+  @@index([storeId, actorId, createdAt])
+  @@index([storeId, action, createdAt])
+}
+
+/// The newest link of one hash chain: one per store, and one per owner for account events.
+model AuditChain {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  ownerId      String   @db.Uuid
+  storeId      String?  @db.Uuid
+  lastSequence Int      @default(0)
+  lastHash     String
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @db.Timestamptz(3)
+
+  owner   Owner      @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  store   Store?     @relation(fields: [storeId, ownerId], references: [id, ownerId], onDelete: Restrict)
+  entries AuditLog[]
+
+  @@unique([storeId, ownerId])
+  @@index([ownerId])
+}
+
+/// Append-only and hash-chained: each entry seals the one before it.
+model AuditLog {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  chainId      String   @db.Uuid
+  sequence     Int
+  storeId      String?  @db.Uuid
+  actorOwnerId String?  @db.Uuid
+  actorStaffId String?  @db.Uuid
+  actorName    String
+  entityType   String
+  entityId     String?  @db.Uuid
+  entityLabel  String
+  action       String
+  /// [{ field, from, to }]
+  changes      Json
+  trigger      String
+  previousHash String
+  hash         String
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  chain      AuditChain @relation(fields: [chainId], references: [id], onDelete: Restrict)
+  store      Store?     @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  actorOwner Owner?     @relation(fields: [actorOwnerId], references: [id], onDelete: Restrict)
+  actorStaff Staff?     @relation(fields: [actorStaffId], references: [id], onDelete: Restrict)
+
+  @@unique([chainId, sequence])
+  @@index([storeId, createdAt])
+  @@index([storeId, entityType, createdAt])
+}
+
+/// Technical events. Deleted after 90 days.
+model SystemLog {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  ownerId   String?  @db.Uuid
+  storeId   String?  @db.Uuid
+  staffId   String?  @db.Uuid
+  level     LogLevel
+  event     String
+  detail    String
+  device    String?
+  requestId String?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  owner Owner? @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  store Store? @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  staff Staff? @relation(fields: [staffId], references: [id], onDelete: Restrict)
+
+  @@index([storeId, createdAt])
+  @@index([ownerId, createdAt])
+  @@index([createdAt])
+}
