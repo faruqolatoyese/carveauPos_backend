@@ -8,5 +8,7 @@ export default defineConfig({
     globals: true,
     root: './',
     include: ['**/*.spec.ts'],
+    // Decorators need this. In the app, NestJS loads it.
+    setupFiles: ['reflect-metadata'],
   },
 });
